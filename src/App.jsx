@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 
 const STORAGE_KEY = "cronicas-da-noite-v5-sheets";
+const INTRO_DURATION_MS = 3100;
 
 const ATTRIBUTE_GROUPS = {
   Físicos: ["Força", "Destreza", "Vigor"],
@@ -122,6 +123,17 @@ function loadSheets() {
     console.error("Não foi possível carregar as fichas salvas:", error);
     return [];
   }
+}
+
+function makePdfFileName(name) {
+  const slug = String(name || "ficha")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+
+  return `cronicas-da-noite-${slug || "ficha"}.pdf`;
 }
 
 function SectionCard({ title, description, children }) {
@@ -744,7 +756,9 @@ function GmView({ sheets, onEdit }) {
       {sheets.length === 0 ? (
         <div className="panel empty-state">
           <h2>Nenhuma ficha disponível</h2>
-          <p>Crie uma ficha ou importe um arquivo JSON enviado por um jogador.</p>
+          <p>
+            Crie uma ficha ou importe o PDF preenchível enviado por um jogador.
+          </p>
         </div>
       ) : (
         <div className="gm-grid">
@@ -767,9 +781,23 @@ function App() {
   const [sheets, setSheets] = useState(loadSheets);
   const [activeId, setActiveId] = useState(sheets[0]?.id ?? null);
   const [activeView, setActiveView] = useState("player");
+  const [showIntro, setShowIntro] = useState(
+    () => !window.matchMedia("(prefers-reduced-motion: reduce)").matches,
+  );
   const [saveMessage, setSaveMessage] = useState("");
   const importInput = useRef(null);
   const activeSheet = sheets.find((sheet) => sheet.id === activeId) ?? null;
+
+  useEffect(() => {
+    if (!showIntro) return undefined;
+
+    const timeout = window.setTimeout(
+      () => setShowIntro(false),
+      INTRO_DURATION_MS,
+    );
+
+    return () => window.clearTimeout(timeout);
+  }, [showIntro]);
 
   useEffect(() => {
     const timeout = window.setTimeout(() => {
@@ -779,7 +807,7 @@ function App() {
       } catch (error) {
         console.error("Não foi possível salvar as fichas:", error);
         setSaveMessage(
-          "Erro ao salvar neste navegador. Exporte um backup das fichas.",
+          "Erro ao salvar neste navegador. Baixe um PDF da ficha como cópia.",
         );
       }
     }, 200);
@@ -817,57 +845,57 @@ function App() {
     setActiveId(remainingSheets[0]?.id ?? null);
   }
 
-  function exportSheets() {
-    const file = new Blob([JSON.stringify(sheets, null, 2)], {
-      type: "application/json",
-    });
-    const url = URL.createObjectURL(file);
-    const link = document.createElement("a");
+  async function exportActiveSheetPdf() {
+    if (!activeSheet) return;
 
-    link.href = url;
-    link.download = "cronicas-da-noite-fichas.json";
-    link.click();
-    URL.revokeObjectURL(url);
+    try {
+      const { createSheetPdf } = await import("./pdfSheets.js");
+      const pdf = await createSheetPdf(
+        activeSheet,
+        ATTRIBUTE_GROUPS,
+        SKILL_GROUPS,
+      );
+      const url = URL.createObjectURL(
+        new Blob([pdf], { type: "application/pdf" }),
+      );
+      const link = document.createElement("a");
+
+      link.href = url;
+      link.download = makePdfFileName(activeSheet.name);
+      link.click();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (error) {
+      console.error("Falha ao exportar ficha em PDF:", error);
+      const message =
+        error instanceof Error ? error.message : "Erro inesperado ao gerar o PDF.";
+      window.alert(`Não foi possível exportar o PDF: ${message}`);
+    }
   }
 
-  async function importSheets(event) {
+  async function importSheetPdf(event) {
     const file = event.target.files?.[0];
     if (!file) return;
 
     try {
-      const importedData = JSON.parse(await file.text());
-      const importedSheets = Array.isArray(importedData)
-        ? importedData
-        : [importedData];
+      const { readSheetPdf } = await import("./pdfSheets.js");
+      const sheetData = await readSheetPdf(
+        file,
+        ATTRIBUTE_GROUPS,
+        SKILL_GROUPS,
+      );
+      const importedSheet = normalizeSheet(sheetData);
 
-      if (
-        importedSheets.length === 0 ||
-        importedSheets.some(
-          (sheet) => !sheet || typeof sheet !== "object" || Array.isArray(sheet),
-        )
-      ) {
-        throw new Error("O arquivo não contém fichas válidas.");
-      }
-
-      const existingIds = new Set(sheets.map((sheet) => sheet.id));
-      const normalizedSheets = importedSheets.map((item) => {
-        const sheet = normalizeSheet(item);
-        if (existingIds.has(sheet.id)) sheet.id = createId();
-        existingIds.add(sheet.id);
-        return sheet;
-      });
-
-      setSheets((currentSheets) => [...currentSheets, ...normalizedSheets]);
-      setActiveId(normalizedSheets[0].id);
+      setSheets((currentSheets) => [...currentSheets, importedSheet]);
+      setActiveId(importedSheet.id);
       setActiveView("player");
       window.alert(
-        `${normalizedSheets.length} ${
-          normalizedSheets.length === 1 ? "ficha importada." : "fichas importadas."
-        }`,
+        `Ficha "${importedSheet.name || "Personagem sem nome"}" importada do PDF.`,
       );
     } catch (error) {
-      console.error("Falha ao importar fichas:", error);
-      window.alert(`Não foi possível importar: ${error.message}`);
+      console.error("Falha ao importar ficha PDF:", error);
+      const message =
+        error instanceof Error ? error.message : "Erro inesperado ao ler o PDF.";
+      window.alert(`Não foi possível importar o PDF: ${message}`);
     } finally {
       event.target.value = "";
     }
@@ -879,11 +907,40 @@ function App() {
   }
 
   return (
-    <main className="app-shell">
+    <>
+      {showIntro && (
+        <div
+          className="intro-screen"
+          role="status"
+          aria-label="Crônicas da Noite"
+        >
+          <div className="intro-content">
+            <div className="intro-emblem" aria-hidden="true">
+              <svg
+                className="intro-core"
+                viewBox="0 0 24 24"
+                aria-hidden="true"
+                focusable="false"
+              >
+                <path d="M12 1C13.5 8.5 15.5 10.5 23 12C15.5 13.5 13.5 15.5 12 23C10.5 15.5 8.5 13.5 1 12C8.5 10.5 10.5 8.5 12 1Z" />
+              </svg>
+            </div>
+            <div className="intro-title">
+              <p>Crônicas da Noite</p>
+              <span>Vampiro: A Máscara · V5</span>
+            </div>
+          </div>
+        </div>
+      )}
+      <main
+        className="app-shell"
+        aria-hidden={showIntro}
+        inert={showIntro ? "" : undefined}
+      >
       <header className="topbar">
         <div className="brand">
           <div className="brand-mark" aria-hidden="true">
-            ✦
+            <img src="/cronicas-logo.png" alt="" />
           </div>
           <div>
             <h1>Crônicas da Noite</h1>
@@ -892,30 +949,36 @@ function App() {
         </div>
 
         <div className="top-actions">
-          <button className="button" type="button" onClick={exportSheets}>
-            Exportar fichas
+          <button
+            className="button"
+            type="button"
+            onClick={exportActiveSheetPdf}
+            disabled={!activeSheet}
+          >
+            Baixar ficha PDF
           </button>
           <button
             className="button"
             type="button"
             onClick={() => importInput.current?.click()}
           >
-            Importar fichas
+            Importar ficha PDF
           </button>
           <input
             ref={importInput}
             className="sr-only"
             type="file"
-            accept="application/json,.json"
-            onChange={importSheets}
+            accept="application/pdf,.pdf"
+            onChange={importSheetPdf}
           />
         </div>
       </header>
 
       <div className="notice">
-        Os dados ficam somente neste navegador. Para compartilhar com o mestre,
-        exporte o arquivo JSON e envie a ele; o modo mestre mostra todas as
-        fichas salvas/importadas aqui. Não há contas nem sincronização online.
+        As fichas ficam somente neste navegador. Exporte a ficha atual como PDF
+        preenchível para compartilhar ou restaurar; o arquivo não é criptografado,
+        então envie-o apenas por um canal confiável. Não há contas nem
+        sincronização online.
       </div>
 
       {saveMessage && (
@@ -953,11 +1016,6 @@ function App() {
               onAdd={addSheet}
             />
             <div className="sheet-content">
-              {activeSheet && (
-                <div className="save-status editor-status" role="status">
-                  {saveMessage || "Salvo neste navegador"}
-                </div>
-              )}
               <SheetEditor
                 sheet={activeSheet}
                 onChange={updateActiveSheet}
@@ -978,7 +1036,8 @@ function App() {
       ) : (
         <GmView sheets={sheets} onEdit={editSheet} />
       )}
-    </main>
+      </main>
+    </>
   );
 }
 
